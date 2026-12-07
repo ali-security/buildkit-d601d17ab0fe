@@ -22,10 +22,6 @@ ARG ALPINE_VERSION=3.20
 ARG XX_VERSION=1.4.0
 ARG BUILDKIT_DEBUG
 
-# minio for s3 integration tests
-FROM minio/minio:${MINIO_VERSION} AS minio
-FROM minio/mc:${MINIO_MC_VERSION} AS minio-mc
-
 # xx is a helper for cross-compilation
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:${XX_VERSION} AS xx
 
@@ -40,6 +36,29 @@ RUN apk add --no-cache git
 FROM golatest AS gobuild-base
 RUN apk add --no-cache file bash clang lld musl-dev pkgconfig git make
 COPY --link --from=xx / /
+
+# minio for s3 integration tests
+# The minio/minio and minio/mc images (Docker Hub, quay.io) and the dl.min.io binaries are
+# no longer served, so build the same releases from source. The pseudo-versions below are
+# what the Go proxy resolves the ${MINIO_VERSION} / ${MINIO_MC_VERSION} release tags to.
+FROM gobuild-base AS minio
+ARG TARGETPLATFORM
+RUN --mount=target=/root/.cache,type=cache \
+  --mount=target=/go/pkg/mod,type=cache <<EOT
+  set -ex
+  CGO_ENABLED=0 xx-go install github.com/minio/minio@v0.0.0-20220503203608-46de9ac03eec
+  mkdir -p /opt/bin
+  if ! xx-info is-cross; then mv /go/bin/minio /opt/bin/; else mv /go/bin/*/minio /opt/bin/; fi
+EOT
+
+FROM gobuild-base AS minio-mc
+ARG TARGETPLATFORM
+RUN --mount=target=/root/.cache,type=cache \
+  --mount=target=/go/pkg/mod,type=cache <<EOT
+  set -ex
+  CGO_ENABLED=0 xx-go install github.com/minio/mc@v0.0.0-20220429144208-5619a78ead66
+  if ! xx-info is-cross; then mv /go/bin/mc /usr/bin/; else mv /go/bin/*/mc /usr/bin/; fi
+EOT
 
 # delve for debug variant
 FROM gobuild-base AS dlv
@@ -329,7 +348,9 @@ ARG TARGETPLATFORM
 RUN --mount=target=/root/.cache,type=cache <<EOT
   set -ex
   xx-go install "gotest.tools/gotestsum@${GOTESTSUM_VERSION}"
-  xx-go install "github.com/wadey/gocovmerge@latest"
+  # gocovmerge has no go.mod, so @latest resolves golang.org/x/tools at HEAD, which
+  # now requires a newer Go than this image; pin x/tools to its release-time version.
+  (mkdir -p /tmp/gocovmerge-build && cd /tmp/gocovmerge-build && go mod init gocovmerge-build && go get github.com/wadey/gocovmerge@b5bfa59ec0ad golang.org/x/tools@v0.22.0 && xx-go install github.com/wadey/gocovmerge)
   mkdir /out
   if ! xx-info is-cross; then
     /go/bin/gotestsum --version
